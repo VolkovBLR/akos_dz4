@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -18,32 +19,31 @@
 #include <unistd.h>
 
 #define SERVER_MAX_CLIENTS 128
-#define SERVER_OUT_CAPACITY 32768
 #define SERVER_LINE_CAPACITY 1024
+#define SERVER_CLIENT_TIMEOUT_MS 10000
+#define SERVER_SNAPSHOT_INTERVAL_MS 5000
 
 typedef struct {
-    int fd;
-    int hello_received;
+    int active;
     char name[64];
-    char input[SERVER_LINE_CAPACITY];
-    size_t input_length;
-    char output[SERVER_OUT_CAPACITY];
-    size_t output_start;
-    size_t output_length;
+    struct sockaddr_storage address;
+    socklen_t address_length;
+    int64_t last_seen_ms;
 } Observer;
 
 typedef struct {
     Race race;
     Observer observers[SERVER_MAX_CLIENTS];
-    int listener;
+    int socket_fd;
     int input_open;
     int autostart;
     int once;
     int stopping;
-    int stop_deadline_set;
     unsigned delay_ms;
     int64_t next_round_ms;
     int64_t stop_deadline_ms;
+    int64_t next_shutdown_notice_ms;
+    int64_t next_snapshot_ms;
 } Server;
 
 static volatile sig_atomic_t caught_signal;
@@ -78,65 +78,70 @@ static void close_observer(Server *server, unsigned index, const char *reason)
 {
     Observer *observer = &server->observers[index];
 
-    if (observer->fd < 0)
+    if (!observer->active)
         return;
     log_message("observer %s disconnected (%s)",
-                observer->name[0] ? observer->name : "pending",
-                reason);
-    close(observer->fd);
+                observer->name, reason);
     memset(observer, 0, sizeof(*observer));
-    observer->fd = -1;
 }
 
-static int queue_to_observer(Server *server, unsigned index,
-                             const char *message)
+static int send_to_observer(Server *server, unsigned index,
+                            const char *message)
 {
     Observer *observer = &server->observers[index];
     size_t length = strlen(message);
-    size_t pending;
+    ssize_t sent;
 
-    if (observer->fd < 0)
+    if (!observer->active)
         return -1;
-    if (observer->output_start > 0) {
-        pending = observer->output_length - observer->output_start;
-        memmove(observer->output, observer->output + observer->output_start,
-                pending);
-        observer->output_start = 0;
-        observer->output_length = pending;
-    }
-    pending = observer->output_length;
-    if (length > sizeof(observer->output) - pending) {
-        close_observer(server, index, "observer output queue is full");
+    sent = sendto(server->socket_fd, message, length, 0,
+                  (struct sockaddr *)&observer->address,
+                  observer->address_length);
+    if (sent < 0) {
+        log_message("could not send UDP datagram to observer %s: %s",
+                    observer->name, strerror(errno));
         return -1;
     }
-    memcpy(observer->output + observer->output_length, message, length);
-    observer->output_length += length;
+    if ((size_t)sent != length) {
+        log_message("incomplete UDP datagram sent to observer %s",
+                    observer->name);
+        return -1;
+    }
     return 0;
 }
 
-static void queue_formatted(Server *server, unsigned index,
-                            const char *format, ...)
+static void send_formatted(Server *server, unsigned index,
+                           const char *format, ...)
 {
-    char message[2048];
+    char message[SERVER_LINE_CAPACITY * 2];
     va_list args;
+    int length;
 
     va_start(args, format);
-    vsnprintf(message, sizeof(message), format, args);
+    length = vsnprintf(message, sizeof(message), format, args);
     va_end(args);
-    queue_to_observer(server, index, message);
+    if (length < 0 || (size_t)length >= sizeof(message)) {
+        log_message("observer message exceeds UDP datagram buffer");
+        return;
+    }
+    send_to_observer(server, index, message);
 }
 
 static void broadcast_event(void *context, const char *event)
 {
     Server *server = context;
-    char message[2304];
+    char message[SERVER_LINE_CAPACITY * 2];
+    int length;
 
     log_message("%s", event);
-    snprintf(message, sizeof(message), "EV %s\n", event);
+    length = snprintf(message, sizeof(message), "EV %s\n", event);
+    if (length < 0 || (size_t)length >= sizeof(message)) {
+        log_message("event exceeds UDP datagram buffer");
+        return;
+    }
     for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i) {
-        if (server->observers[i].fd >= 0 &&
-            server->observers[i].hello_received)
-            queue_to_observer(server, i, message);
+        if (server->observers[i].active)
+            send_to_observer(server, i, message);
     }
 }
 
@@ -145,29 +150,30 @@ static void send_snapshot(Server *server, unsigned index)
     const char *state = server->race.state == RACE_WAITING ? "waiting" :
         server->race.state == RACE_RUNNING ? "running" : "finished";
 
-    queue_formatted(server, index,
-                    "EV SNAPSHOT state=%s round=%u lanes=%u cells=%u laps=%u "
-                    "teams=%u cars=%u\n",
-                    state, server->race.rounds, server->race.config.lanes,
-                    server->race.config.cells, server->race.config.laps,
-                    server->race.config.teams, server->race.car_count);
+    send_formatted(server, index,
+                   "EV SNAPSHOT state=%s round=%u lanes=%u cells=%u laps=%u "
+                   "teams=%u cars=%u\n",
+                   state, server->race.rounds, server->race.config.lanes,
+                   server->race.config.cells, server->race.config.laps,
+                   server->race.config.teams, server->race.car_count);
     for (unsigned i = 0; i < server->race.car_count; ++i) {
         const RaceCar *car = &server->race.cars[i];
         const char *status = car->finished ? "FINISH" :
             car->retired ? "RETIRED" : "RUNNING";
 
-        queue_formatted(server, index,
-                        "EV CAR id=%u team=%u vehicle=%u status=%s "
-                        "progress=%lld lane=%u cell=%u points=%llu rank=%u\n",
-                        car->id, car->team, car->vehicle, status,
-                        (long long)car->progress, car->lane,
-                        race_cell(&server->race, car->progress),
-                        (unsigned long long)car->points,
-                        car->final_rank);
+        send_formatted(server, index,
+                       "EV CAR id=%u team=%u vehicle=%u status=%s "
+                       "progress=%lld lane=%u cell=%u points=%llu rank=%u\n",
+                       car->id, car->team, car->vehicle, status,
+                       (long long)car->progress, car->lane,
+                       race_cell(&server->race, car->progress),
+                       (unsigned long long)car->points,
+                       car->final_rank);
     }
     if (race_is_done(&server->race))
-        queue_formatted(server, index, "EV END status=complete rounds=%u\n",
-                        server->race.rounds);
+        send_formatted(server, index,
+                       "EV END status=complete rounds=%u\n",
+                       server->race.rounds);
 }
 
 static int set_nonblocking(int fd)
@@ -179,17 +185,17 @@ static int set_nonblocking(int fd)
     return 0;
 }
 
-static int create_listener(const char *host, const char *port)
+static int create_udp_socket(const char *host, const char *port)
 {
     struct addrinfo hints;
     struct addrinfo *addresses = NULL;
     struct addrinfo *address;
-    int listener = -1;
+    int socket_fd = -1;
     int result;
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_socktype = SOCK_DGRAM;
     hints.ai_flags = AI_PASSIVE;
     result = getaddrinfo(host, port, &hints, &addresses);
     if (result != 0) {
@@ -199,55 +205,97 @@ static int create_listener(const char *host, const char *port)
     for (address = addresses; address != NULL; address = address->ai_next) {
         int reuse = 1;
 
-        listener = socket(address->ai_family, address->ai_socktype,
-                          address->ai_protocol);
-        if (listener < 0)
+        socket_fd = socket(address->ai_family, address->ai_socktype,
+                           address->ai_protocol);
+        if (socket_fd < 0)
             continue;
-        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-        if (set_nonblocking(listener) == 0 &&
-            bind(listener, address->ai_addr, address->ai_addrlen) == 0 &&
-            listen(listener, 32) == 0)
+        setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        if (set_nonblocking(socket_fd) == 0 &&
+            bind(socket_fd, address->ai_addr, address->ai_addrlen) == 0)
             break;
-        close(listener);
-        listener = -1;
+        close(socket_fd);
+        socket_fd = -1;
     }
     freeaddrinfo(addresses);
-    if (listener < 0)
-        perror("listen");
-    return listener;
+    if (socket_fd < 0)
+        perror("UDP bind");
+    return socket_fd;
+}
+
+static int same_address(const Observer *observer,
+                        const struct sockaddr_storage *address,
+                        socklen_t address_length)
+{
+    (void)address_length;
+    if (!observer->active ||
+        observer->address.ss_family != address->ss_family)
+        return 0;
+    if (address->ss_family == AF_INET) {
+        const struct sockaddr_in *left =
+            (const struct sockaddr_in *)&observer->address;
+        const struct sockaddr_in *right =
+            (const struct sockaddr_in *)address;
+
+        return left->sin_port == right->sin_port &&
+            left->sin_addr.s_addr == right->sin_addr.s_addr;
+    }
+    if (address->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *left =
+            (const struct sockaddr_in6 *)&observer->address;
+        const struct sockaddr_in6 *right =
+            (const struct sockaddr_in6 *)address;
+
+        return left->sin6_port == right->sin6_port &&
+            left->sin6_scope_id == right->sin6_scope_id &&
+            memcmp(&left->sin6_addr, &right->sin6_addr,
+                   sizeof(left->sin6_addr)) == 0;
+    }
+    return 0;
 }
 
 static void send_observer_snapshot(Server *server, unsigned index)
 {
-    Observer *observer = &server->observers[index];
-
-    observer->hello_received = 1;
-    queue_formatted(server, index, "WELCOME role=observer name=%s\n",
-                    observer->name);
+    send_formatted(server, index, "WELCOME role=observer name=%s\n",
+                   server->observers[index].name);
     send_snapshot(server, index);
-    log_message("observer %s connected", observer->name);
 }
 
-static void process_observer_line(Server *server, unsigned index, char *line)
+static void send_to_address(Server *server,
+                            const struct sockaddr_storage *address,
+                            socklen_t address_length, const char *message)
 {
-    Observer *observer = &server->observers[index];
+    size_t length = strlen(message);
+    ssize_t sent = sendto(server->socket_fd, message, length, 0,
+                          (const struct sockaddr *)address, address_length);
 
-    if (!observer->hello_received) {
-        char *name;
-        size_t length;
+    if (sent < 0) {
+        log_message("could not reply to UDP client: %s", strerror(errno));
+    } else if ((size_t)sent != length) {
+        log_message("incomplete UDP reply sent");
+    }
+}
 
-        if (strncmp(line, "HELLO ", 6) != 0) {
-            queue_to_observer(server, index, "ERROR expected HELLO name\n");
-            close_observer(server, index, "invalid handshake");
-            return;
-        }
-        name = line + 6;
+static void process_observer_datagram(Server *server, char *message,
+                                      struct sockaddr_storage *address,
+                                      socklen_t address_length)
+{
+    size_t length = strlen(message);
+    unsigned slot;
+    char *name;
+    int was_active;
+    int same_endpoint;
+
+    while (length > 0 &&
+           (message[length - 1] == '\n' || message[length - 1] == '\r'))
+        message[--length] = '\0';
+    if (strncmp(message, "HELLO ", 6) == 0) {
+        name = message + 6;
         while (*name == ' ')
             ++name;
         length = strlen(name);
-        if (length == 0 || length >= sizeof(observer->name)) {
-            queue_to_observer(server, index, "ERROR invalid observer name\n");
-            close_observer(server, index, "invalid observer name");
+        if (length == 0 || length >= sizeof(server->observers[0].name)) {
+            send_to_address(server, address, address_length,
+                            "ERROR invalid observer name\n");
             return;
         }
         for (size_t i = 0; i < length; ++i) {
@@ -257,133 +305,84 @@ static void process_observer_line(Server *server, unsigned index, char *line)
                 character != '_' && character != '.')
                 name[i] = '_';
         }
-        memcpy(observer->name, name, length + 1);
-        send_observer_snapshot(server, index);
-        return;
-    }
-    queue_to_observer(server, index, "EV ERROR read-only observer\n");
-}
-
-static void read_observer(Server *server, unsigned index)
-{
-    Observer *observer = &server->observers[index];
-    char bytes[1024];
-
-    while (observer->fd >= 0) {
-        ssize_t count = recv(observer->fd, bytes, sizeof(bytes), 0);
-
-        if (count == 0) {
-            close_observer(server, index, "connection closed");
+        for (slot = 0; slot < SERVER_MAX_CLIENTS; ++slot) {
+            if (same_address(&server->observers[slot], address,
+                             address_length) ||
+                (server->observers[slot].active &&
+                 strcmp(server->observers[slot].name, name) == 0))
+                break;
+        }
+        if (slot == SERVER_MAX_CLIENTS) {
+            for (slot = 0; slot < SERVER_MAX_CLIENTS; ++slot) {
+                if (!server->observers[slot].active)
+                    break;
+            }
+        }
+        if (slot == SERVER_MAX_CLIENTS) {
+            send_to_address(server, address, address_length,
+                            "ERROR observer limit reached\n");
+            log_message("UDP observer rejected: observer limit reached");
             return;
         }
+        was_active = server->observers[slot].active;
+        same_endpoint = was_active &&
+            same_address(&server->observers[slot], address, address_length);
+        if (!was_active)
+            log_message("UDP observer %s connected", name);
+        else if (!same_endpoint)
+            log_message("UDP observer %s reconnected from a new endpoint",
+                        server->observers[slot].name);
+        server->observers[slot].active = 1;
+        memcpy(server->observers[slot].name, name, strlen(name) + 1);
+        memcpy(&server->observers[slot].address, address,
+               address_length);
+        server->observers[slot].address_length = address_length;
+        server->observers[slot].last_seen_ms = monotonic_milliseconds();
+        send_observer_snapshot(server, slot);
+    } else {
+        for (slot = 0; slot < SERVER_MAX_CLIENTS; ++slot) {
+            if (same_address(&server->observers[slot], address,
+                             address_length))
+                break;
+        }
+        if (slot == SERVER_MAX_CLIENTS) {
+            send_to_address(server, address, address_length,
+                            "ERROR send HELLO name first\n");
+            return;
+        }
+        if (strcmp(message, "PING") == 0) {
+            server->observers[slot].last_seen_ms = monotonic_milliseconds();
+        } else if (strcmp(message, "BYE") == 0) {
+            close_observer(server, slot, "client sent BYE");
+        } else {
+            send_to_observer(server, slot,
+                             "EV ERROR read-only observer\n");
+        }
+    }
+}
+
+static void read_observers(Server *server)
+{
+    for (;;) {
+        char message[SERVER_LINE_CAPACITY];
+        struct sockaddr_storage address;
+        socklen_t address_length = sizeof(address);
+        ssize_t count = recvfrom(server->socket_fd, message,
+                                 sizeof(message) - 1, 0,
+                                 (struct sockaddr *)&address,
+                                 &address_length);
+
         if (count < 0) {
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return;
-            close_observer(server, index, strerror(errno));
+            log_message("recvfrom failed: %s", strerror(errno));
             return;
         }
-        for (ssize_t i = 0; i < count; ++i) {
-            char character = bytes[i];
-
-            if (character == '\n') {
-                observer->input[observer->input_length] = '\0';
-                if (observer->input_length > 0 &&
-                    observer->input[observer->input_length - 1] == '\r')
-                    observer->input[--observer->input_length] = '\0';
-                process_observer_line(server, index, observer->input);
-                observer->input_length = 0;
-                if (observer->fd < 0)
-                    return;
-            } else if (observer->input_length + 1 <
-                       sizeof(observer->input)) {
-                observer->input[observer->input_length++] = character;
-            } else {
-                close_observer(server, index, "input line too long");
-                return;
-            }
-        }
+        message[count] = '\0';
+        process_observer_datagram(server, message, &address, address_length);
     }
-}
-
-static void accept_observers(Server *server)
-{
-    for (;;) {
-        int fd = accept(server->listener, NULL, NULL);
-        unsigned slot;
-
-        if (fd < 0) {
-            if (errno == EINTR)
-                continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return;
-            perror("accept");
-            return;
-        }
-        for (slot = 0; slot < SERVER_MAX_CLIENTS; ++slot) {
-            if (server->observers[slot].fd < 0)
-                break;
-        }
-        if (slot == SERVER_MAX_CLIENTS) {
-            static const char message[] = "ERROR observer limit reached\n";
-
-            send(fd, message, sizeof(message) - 1, 0);
-            close(fd);
-            log_message("connection rejected: observer limit reached");
-            continue;
-        }
-        if (set_nonblocking(fd) != 0) {
-            close(fd);
-            continue;
-        }
-        memset(&server->observers[slot], 0, sizeof(server->observers[slot]));
-        server->observers[slot].fd = fd;
-        log_message("TCP observer connection accepted");
-    }
-}
-
-static int flush_observer(Server *server, unsigned index)
-{
-    Observer *observer = &server->observers[index];
-
-    while (observer->fd >= 0 &&
-           observer->output_start < observer->output_length) {
-        ssize_t count = send(observer->fd,
-                             observer->output + observer->output_start,
-                             observer->output_length - observer->output_start,
-                             0);
-
-        if (count > 0) {
-            observer->output_start += (size_t)count;
-            continue;
-        }
-        if (count < 0 && errno == EINTR)
-            continue;
-        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return 0;
-        close_observer(server, index,
-                       count == 0 ? "socket write returned zero" :
-                       strerror(errno));
-        return -1;
-    }
-    if (observer->fd >= 0) {
-        observer->output_start = 0;
-        observer->output_length = 0;
-    }
-    return 0;
-}
-
-static int any_pending_output(const Server *server)
-{
-    for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i) {
-        const Observer *observer = &server->observers[i];
-
-        if (observer->fd >= 0 &&
-            observer->output_start < observer->output_length)
-            return 1;
-    }
-    return 0;
 }
 
 static void begin_shutdown(Server *server, const char *reason)
@@ -393,12 +392,8 @@ static void begin_shutdown(Server *server, const char *reason)
     server->stopping = 1;
     log_message("shutdown requested: %s", reason);
     broadcast_event(server, "END status=server-shutdown");
-    if (server->listener >= 0) {
-        close(server->listener);
-        server->listener = -1;
-    }
-    server->stop_deadline_ms = monotonic_milliseconds() + 700;
-    server->stop_deadline_set = 1;
+    server->stop_deadline_ms = monotonic_milliseconds() + 800;
+    server->next_shutdown_notice_ms = monotonic_milliseconds() + 200;
 }
 
 static void process_command(Server *server, char *line)
@@ -418,13 +413,12 @@ static void process_command(Server *server, char *line)
             log_message("start ignored: race is already active or complete");
         }
     } else if (strcmp(line, "status") == 0) {
-        log_message("state=%s round=%u active-observers:",
+        log_message("state=%s round=%u active-UDP-observers:",
                     server->race.state == RACE_WAITING ? "waiting" :
                     server->race.state == RACE_RUNNING ? "running" : "finished",
                     server->race.rounds);
         for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i) {
-            if (server->observers[i].fd >= 0 &&
-                server->observers[i].hello_received)
+            if (server->observers[i].active)
                 log_message("  %s", server->observers[i].name);
         }
     } else if (strcmp(line, "quit") == 0) {
@@ -473,8 +467,7 @@ static int server_loop(Server *server)
         log_message("ready; connect observers, then enter start");
     }
     while (1) {
-        struct pollfd descriptors[SERVER_MAX_CLIENTS + 2];
-        int descriptor_slots[SERVER_MAX_CLIENTS + 2];
+        struct pollfd descriptors[2];
         nfds_t count = 0;
         int timeout = -1;
         int poll_result;
@@ -482,45 +475,33 @@ static int server_loop(Server *server)
 
         if (caught_signal && !server->stopping)
             begin_shutdown(server, caught_signal == SIGINT ? "SIGINT" : "SIGTERM");
-        if (server->stopping &&
-            (!any_pending_output(server) ||
-             (server->stop_deadline_set && now >= server->stop_deadline_ms)))
+        if (server->stopping && now >= server->stop_deadline_ms)
             break;
 
-        if (server->listener >= 0 && !server->stopping) {
-            descriptors[count].fd = server->listener;
+        if (server->socket_fd >= 0) {
+            descriptors[count].fd = server->socket_fd;
             descriptors[count].events = POLLIN;
             descriptors[count].revents = 0;
-            descriptor_slots[count++] = -1;
+            ++count;
         }
         if (server->input_open && !server->stopping) {
             descriptors[count].fd = STDIN_FILENO;
             descriptors[count].events = POLLIN;
             descriptors[count].revents = 0;
-            descriptor_slots[count++] = -2;
-        }
-        for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i) {
-            Observer *observer = &server->observers[i];
-
-            if (observer->fd < 0)
-                continue;
-            descriptors[count].fd = observer->fd;
-            descriptors[count].events = POLLIN;
-            if (observer->output_start < observer->output_length)
-                descriptors[count].events |= POLLOUT;
-            descriptors[count].revents = 0;
-            descriptor_slots[count++] = (int)i;
+            ++count;
         }
 
         if (server->stopping) {
-            timeout = 100;
+            int64_t remaining = server->stop_deadline_ms - now;
+
+            timeout = remaining < 100 ? (int)remaining : 100;
         } else if (server->race.state == RACE_RUNNING) {
             int64_t remaining = server->next_round_ms - now;
 
             timeout = remaining <= 0 ? 0 :
                 remaining > 1000 ? 1000 : (int)remaining;
         } else {
-            timeout = -1;
+            timeout = count == 0 ? -1 : 1000;
         }
         poll_result = poll(descriptors, count, timeout);
         if (poll_result < 0 && errno != EINTR) {
@@ -529,30 +510,45 @@ static int server_loop(Server *server)
         }
         if (poll_result > 0) {
             for (nfds_t i = 0; i < count; ++i) {
-                int slot = descriptor_slots[i];
-
                 if (descriptors[i].revents == 0)
                     continue;
-                if (slot == -1) {
+                if (descriptors[i].fd == server->socket_fd) {
                     if (descriptors[i].revents & POLLIN)
-                        accept_observers(server);
-                } else if (slot == -2) {
+                        read_observers(server);
+                    if (descriptors[i].revents &
+                        (POLLERR | POLLHUP | POLLNVAL))
+                        log_message("UDP socket reported an error");
+                } else {
                     if (descriptors[i].revents & (POLLIN | POLLHUP))
                         read_server_commands(server, command_line,
                                              &command_length);
-                } else if (server->observers[slot].fd >= 0) {
-                    if (descriptors[i].revents & POLLIN)
-                        read_observer(server, (unsigned)slot);
-                    if (server->observers[slot].fd >= 0 &&
-                        descriptors[i].revents & POLLOUT)
-                        flush_observer(server, (unsigned)slot);
-                    if (server->observers[slot].fd >= 0 &&
-                        descriptors[i].revents & (POLLERR | POLLHUP | POLLNVAL))
-                        close_observer(server, (unsigned)slot, "poll reported closure");
                 }
             }
         }
         now = monotonic_milliseconds();
+        if (server->stopping && now >= server->next_shutdown_notice_ms &&
+            now < server->stop_deadline_ms) {
+            for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i) {
+                if (server->observers[i].active)
+                    send_to_observer(server, i,
+                                     "EV END status=server-shutdown\n");
+            }
+            server->next_shutdown_notice_ms = now + 200;
+        }
+        if (!server->stopping && now >= server->next_snapshot_ms) {
+            for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i) {
+                if (server->observers[i].active)
+                    send_snapshot(server, i);
+            }
+            server->next_snapshot_ms = now + SERVER_SNAPSHOT_INTERVAL_MS;
+        }
+        for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i) {
+            Observer *observer = &server->observers[i];
+
+            if (observer->active &&
+                now - observer->last_seen_ms > SERVER_CLIENT_TIMEOUT_MS)
+                close_observer(server, i, "heartbeat timeout");
+        }
         if (!server->stopping && server->race.state == RACE_RUNNING &&
             now >= server->next_round_ms) {
             race_run_round(&server->race);
@@ -718,11 +714,9 @@ int main(int argc, char **argv)
         return 2;
 
     memset(&server, 0, sizeof(server));
-    server.listener = -1;
+    server.socket_fd = -1;
     server.input_open = 1;
     server.delay_ms = 100;
-    for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i)
-        server.observers[i].fd = -1;
 
     for (int i = 1; i < argc; ++i) {
         uint64_t number;
@@ -772,13 +766,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "race initialization failed: %s\n", error);
         return 2;
     }
-    server.listener = create_listener(bind_host, port);
-    if (server.listener < 0)
+    server.socket_fd = create_udp_socket(bind_host, port);
+    if (server.socket_fd < 0)
         return 1;
+    server.next_snapshot_ms =
+        monotonic_milliseconds() + SERVER_SNAPSHOT_INTERVAL_MS;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
-    log_message("listening on %s:%s; TCP observers are read-only", bind_host, port);
+    log_message("listening on %s:%s; UDP observers are read-only",
+                bind_host, port);
     log_message("track lanes=%u cells=%u laps=%u teams=%u seed=%llu",
                 config.lanes, config.cells, config.laps, config.teams,
                 (unsigned long long)config.seed);
@@ -787,14 +784,14 @@ int main(int argc, char **argv)
     if (server_loop(&server) != 0) {
         for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i)
             close_observer(&server, i, "server failure");
-        if (server.listener >= 0)
-            close(server.listener);
+        if (server.socket_fd >= 0)
+            close(server.socket_fd);
         return 1;
     }
     for (unsigned i = 0; i < SERVER_MAX_CLIENTS; ++i)
         close_observer(&server, i, "server stopped");
-    if (server.listener >= 0)
-        close(server.listener);
+    if (server.socket_fd >= 0)
+        close(server.socket_fd);
     log_message("server stopped");
     return 0;
 }
