@@ -1,15 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t caught_signal;
@@ -19,13 +18,31 @@ static void handle_signal(int signal_number)
     caught_signal = signal_number;
 }
 
-static int64_t monotonic_milliseconds(void)
+static int set_nonblocking(int fd)
 {
-    struct timespec value;
+    int flags = fcntl(fd, F_GETFL, 0);
 
-    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0)
-        return 0;
-    return (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000;
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        return -1;
+    return 0;
+}
+
+static int wait_for_socket(int fd, short events, int timeout_ms)
+{
+    struct pollfd descriptor;
+    int result;
+
+    descriptor.fd = fd;
+    descriptor.events = events;
+    descriptor.revents = 0;
+    do {
+        result = poll(&descriptor, 1, timeout_ms);
+    } while (result < 0 && errno == EINTR && !caught_signal);
+    if (result <= 0)
+        return -1;
+    if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))
+        return -1;
+    return descriptor.revents & events ? 0 : -1;
 }
 
 static int connect_to_server(const char *host, const char *port)
@@ -38,7 +55,7 @@ static int connect_to_server(const char *host, const char *port)
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_socktype = SOCK_STREAM;
     result = getaddrinfo(host, port, &hints, &addresses);
     if (result != 0) {
         fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(result));
@@ -50,10 +67,26 @@ static int connect_to_server(const char *host, const char *port)
 
         if (fd < 0)
             continue;
+        if (set_nonblocking(fd) != 0) {
+            close(fd);
+            continue;
+        }
         result = connect(fd, address->ai_addr, address->ai_addrlen);
         if (result == 0) {
             connected = fd;
             break;
+        }
+        if (errno == EINPROGRESS && wait_for_socket(fd, POLLOUT, 5000) == 0) {
+            int socket_error = 0;
+            socklen_t error_size = sizeof(socket_error);
+
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error,
+                           &error_size) == 0 && socket_error == 0) {
+                connected = fd;
+                break;
+            }
+            if (socket_error != 0)
+                errno = socket_error;
         }
         close(fd);
     }
@@ -61,12 +94,26 @@ static int connect_to_server(const char *host, const char *port)
     return connected;
 }
 
-static int send_message(int fd, const char *message)
+static int send_line(int fd, const char *line)
 {
-    size_t length = strlen(message);
-    ssize_t sent = send(fd, message, length, 0);
+    size_t length = strlen(line);
+    size_t sent = 0;
 
-    return sent == (ssize_t)length ? 0 : -1;
+    while (sent < length) {
+        ssize_t count = send(fd, line + sent, length - sent, 0);
+
+        if (count > 0) {
+            sent += (size_t)count;
+            continue;
+        }
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            wait_for_socket(fd, POLLOUT, 5000) == 0)
+            continue;
+        return -1;
+    }
+    return 0;
 }
 
 static void print_line(const char *name, const char *line)
@@ -75,55 +122,21 @@ static void print_line(const char *name, const char *line)
     fflush(stdout);
 }
 
-static void print_datagram(const char *name, char *message)
+static int observe(int fd, const char *name)
 {
-    char *line = message;
-    char *newline;
-
-    while ((newline = strchr(line, '\n')) != NULL) {
-        *newline = '\0';
-        if (newline > line && newline[-1] == '\r')
-            newline[-1] = '\0';
-        if (*line != '\0')
-            print_line(name, line);
-        line = newline + 1;
-    }
-    if (*line != '\0') {
-        size_t length = strlen(line);
-
-        if (length > 0 && line[length - 1] == '\r')
-            line[length - 1] = '\0';
-        print_line(name, line);
-    }
-}
-
-static int observe(int fd, const char *name, const char *hello)
-{
-    char bytes[4096];
-    int welcomed = 0;
-    int64_t started_ms = monotonic_milliseconds();
-    int64_t next_send_ms = 0;
+    char bytes[2048];
+    char line[4096];
+    size_t line_length = 0;
+    int saw_end = 0;
 
     while (!caught_signal) {
-        struct pollfd descriptor = {fd, POLLIN, 0};
-        int64_t now = monotonic_milliseconds();
-        int timeout = 250;
+        struct pollfd descriptor;
         int poll_result;
 
-        if (now >= next_send_ms) {
-            const char *message = welcomed ? "PING\n" : hello;
-
-            if (send_message(fd, message) != 0) {
-                perror("send");
-                return -1;
-            }
-            next_send_ms = now + (welcomed ? 2000 : 1000);
-        }
-        if (!welcomed && now - started_ms >= 10000) {
-            fprintf(stderr, "no UDP welcome received from server\n");
-            return -1;
-        }
-        poll_result = poll(&descriptor, 1, timeout);
+        descriptor.fd = fd;
+        descriptor.events = POLLIN;
+        descriptor.revents = 0;
+        poll_result = poll(&descriptor, 1, 1000);
         if (poll_result < 0) {
             if (errno == EINTR)
                 continue;
@@ -133,56 +146,36 @@ static int observe(int fd, const char *name, const char *hello)
         if (poll_result == 0)
             continue;
         if (descriptor.revents & POLLIN) {
-            ssize_t count = recv(fd, bytes, sizeof(bytes) - 1, 0);
-            char *line;
+            ssize_t count = recv(fd, bytes, sizeof(bytes), 0);
 
+            if (count == 0)
+                return saw_end ? 0 : -1;
             if (count < 0) {
-                if (errno == EINTR || errno == EAGAIN ||
-                    errno == EWOULDBLOCK)
-                    continue;
-                if (errno == ECONNREFUSED && !welcomed)
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                     continue;
                 perror("recv");
                 return -1;
             }
-            bytes[count] = '\0';
-            line = bytes;
-            while (*line == '\n' || *line == '\r')
-                ++line;
-            if (strncmp(line, "WELCOME ", 8) == 0)
-                welcomed = 1;
-            print_datagram(name, bytes);
-            if (strncmp(line, "EV END ", 7) == 0) {
-                (void)send_message(fd, "BYE\n");
+            for (ssize_t i = 0; i < count; ++i) {
+                if (bytes[i] == '\n') {
+                    line[line_length] = '\0';
+                    print_line(name, line);
+                    if (strncmp(line, "EV END ", 7) == 0)
+                        saw_end = 1;
+                    line_length = 0;
+                } else if (line_length + 1 < sizeof(line)) {
+                    line[line_length++] = bytes[i];
+                } else {
+                    fprintf(stderr, "server sent an overlong line\n");
+                    return -1;
+                }
+            }
+            if (saw_end)
                 return 0;
-            }
-            if (strncmp(line, "ERROR ", 6) == 0) {
-                fprintf(stderr, "[%s] server rejected observer: %s", name,
-                        line + 6);
-                return -1;
-            }
         }
-        if (descriptor.revents & POLLNVAL) {
-            fprintf(stderr, "UDP socket became invalid\n");
-            return -1;
-        }
-        if (descriptor.revents & POLLERR) {
-            int socket_error = 0;
-            socklen_t error_size = sizeof(socket_error);
-
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error,
-                           &error_size) != 0) {
-                perror("getsockopt");
-                return -1;
-            }
-            if (welcomed && socket_error != 0) {
-                errno = socket_error;
-                perror("UDP server became unreachable");
-                return -1;
-            }
-        }
+        if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))
+            return saw_end ? 0 : -1;
     }
-    (void)send_message(fd, "BYE\n");
     return 0;
 }
 
@@ -234,10 +227,14 @@ int main(int argc, char **argv)
         return 1;
     }
     snprintf(hello, sizeof(hello), "HELLO %s\n", name);
-    printf("[%s] sending UDP HELLO to %s:%s as read-only observer\n",
-           name, host, port);
+    if (send_line(fd, hello) != 0) {
+        perror("send");
+        close(fd);
+        return 1;
+    }
+    printf("[%s] connected to %s:%s as read-only observer\n", name, host, port);
     fflush(stdout);
-    result = observe(fd, name, hello);
+    result = observe(fd, name);
     if (caught_signal)
         printf("[%s] observer disconnected by signal %d\n", name, caught_signal);
     else if (result == 0)
